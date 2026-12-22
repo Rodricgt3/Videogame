@@ -5426,6 +5426,16 @@ const lineGP=Float32Array.from(bends,(_,i)=>{
  return lane/9
 });
 // Ajuste entre carreras. El tráfico y la posición no alteran la potencia durante la vuelta.
+// Tiempo objetivo del líder frente al ritmo de referencia de cada circuito.
+const paceRatios=[1.10,1.01,.97];
+// Diferencia medida entre la trazada de carrera y el perfil de la línea central.
+const lineCorrection={pegaso:1.017,tokyo:1.015,sierra:1.025}[trackId];
+const tightBend=Array.from(curvature).sort((a,b)=>a-b)[Math.floor(.78*N)];
+const apexGP=Float32Array.from(bends,(bend,i)=>{
+ const k=Math.abs(bend),out=bends[(i+12)%N];
+ if(k<Math.max(.022,tightBend)||bend*out<-.00015)return 0;
+ return clamp((k-Math.abs(out))*45,0,1)
+});
 let form=[],referenceLap=0;
 function preparePace(){
  const key=trackId+':'+active;
@@ -5460,11 +5470,12 @@ function matchPace(r,level,slot){
   const i=j%N,v=speeds[(i+N-1)%N];
   speeds[i]=Math.min(speeds[i],Math.sqrt(v*v+2*Math.max(0,npcAccel(r,v))))
  }
- const best=referenceLap;
  let seconds=0;
  for(const speed of speeds)seconds+=1/speed;
- const goal=best*[1.14,1.06,1.012][level]/margin+(.55+.12*me.slot)/totalLaps;
- r.factor=Number.isFinite(best)&&best>0?clamp(seconds/goal,.35,1):1;
+ // La salida desde parado cuesta tiempo incluso sin tráfico. Compensarla una sola vez.
+ const startLoss=Math.min(speeds[0],26)/(2*r.power)+[.5,.35,.22][level];
+ const goal=referenceLap*paceRatios[level]*lineCorrection/margin-startLoss/totalLaps;
+ r.factor=referenceLap>0?clamp(seconds/goal,.35,1):1;
  r.reaction=[.5,.35,.22][level]+slot*.02
 }
 function npcAccel(r,speed,mult=1){
@@ -5569,9 +5580,16 @@ function advanceNPC(r,dt,clock){
  }
  r.targetLane=left<=right?clamp(r.targetLane,left,right):clamp(r.lane,-6.6,6.6);
  // El eje trasero desliza solo bajo carga. El contravolante estabiliza la salida.
- const slide=clamp((Math.abs(bend)-.023)*52,0,1)*clamp((load-.61)*3,0,1);
+ const clear=left===-6.6&&right===6.6&&nearestGap>10&&clock>=r.avoidUntil;
+ const slide=clear&&!boosting?apexGP[i]*clamp((load-.32)*3.5,0,1):0;
  const desired=Math.sign(bend)*slide*r.maxSlip;
  r.slip+=clamp(desired-r.slip,-dt*1.45,dt*1.45);
+ // Al rotar hacia la salida se puede abrir gas antes, respetando agarre y aceleración.
+ if(slide>0&&r.slip*bend>0){
+  const exit=r.pace[(i+6)%N]*r.factor;
+  const safe=Math.sqrt(r.cornerGrip/Math.max(.001,Math.abs(bend)));
+  target+=Math.max(0,Math.min(safe,exit)-target)*slide*Math.min(1,Math.abs(r.slip)*6)
+ }
  const lateral=clamp((r.targetLane-r.lane)*2.1,-4.6,4.6);
  r.lateral+=clamp(lateral-r.lateral,-dt*10,dt*10);
  r.lane=clamp(r.lane+r.lateral*dt,-7,7);
