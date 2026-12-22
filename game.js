@@ -5415,13 +5415,42 @@ function setNpcCount(n){
 }
 // Perfil por metro. Se calcula al formar la parrilla, nunca según la posición en carrera.
 const curvature=pts.slice(0,N).map((_,i)=>tang[(i+N-4)%N].angleTo(tang[(i+4)%N])/8);
+// Curvatura con signo y trazada suavizada, calculadas una vez por circuito.
+const bends=Float32Array.from(curvature,(k,i)=>k*Math.sign(tang[(i+4)%N].dot(side[i])-tang[(i+N-4)%N].dot(side[i])));
+const lineGP=Float32Array.from(bends,(_,i)=>{
+ let lane=0;
+ for(let d=-8;d<=8;d+=2){
+  const j=(i+d+N)%N;
+  lane+=clamp(85*bends[j]-48*bends[(j+24)%N]-34*bends[(j+N-24)%N],-3.4,3.4)
+ }
+ return lane/9
+});
+// Ajuste entre carreras. El tráfico y la posición no alteran la potencia durante la vuelta.
+let form=[],referenceLap=0;
+function preparePace(){
+ const key=trackId+':'+active;
+ form=[];
+ try{form=JSON.parse(localStorage.getItem('cgForm:'+key)||'[]').filter(t=>Number.isFinite(t)&&t>N/55&&t<N/7).slice(-5)}catch{}
+ const best=Number(carLaps[key]);
+ const ordered=form.slice().sort((a,b)=>a-b);
+ const median=ordered.length?ordered[Math.floor((ordered.length-1)/2)]:0;
+ referenceLap=best>N/55&&best<N/7?best:0;
+ if(median)referenceLap=referenceLap?clamp(median,referenceLap*.96,referenceLap*1.12):median
+}
+function recordPace(){
+ for(const lap of laps.slice().reverse()){
+  const t=lap.time-(lap.count===1?2.5:0);
+  if(t>N/55&&t<N/7&&(!referenceLap||t<referenceLap*1.35))form.push(t)
+ }
+ try{localStorage.setItem('cgForm:'+trackId+':'+active,JSON.stringify(form.slice(-5)))}catch{}
+}
 function matchPace(r,level,slot){
- const margin=1-slot*.006;
+ const margin=1-.035*slot/Math.max(1,npcCount-1);
  r.power=spec.accel*[.76,.87,.96][level]*margin;
- const grip=spec.grip*[.48,.64,.80][level]*margin;
+ const grip=r.cornerGrip=spec.grip*[.51,.68,.82][level]*margin;
  const limit=spec.limit*[.78,.87,.95][level];
  const speeds=r.pace??=new Float32Array(N);
- for(let i=0;i<N;i++)speeds[i]=Math.min(limit,Math.sqrt(grip/Math.max(.001,curvature[i])));
+ for(let i=0;i<N;i++)speeds[i]=Math.min(limit,Math.sqrt(grip/Math.max(.001,.72*curvature[i]+.14*(curvature[(i+6)%N]+curvature[(i+N-6)%N]))));
  // Dos recorridos para propagar frenadas y aceleraciones a través de la meta.
  for(let j=2*N-1;j>=0;j--){
   const i=j%N;
@@ -5431,10 +5460,10 @@ function matchPace(r,level,slot){
   const i=j%N,v=speeds[(i+N-1)%N];
   speeds[i]=Math.min(speeds[i],Math.sqrt(v*v+2*Math.max(0,npcAccel(r,v))))
  }
- const best=Number(carLaps[trackId+':'+active]);
+ const best=referenceLap;
  let seconds=0;
  for(const speed of speeds)seconds+=1/speed;
- const goal=best*[1.17,1.085,1.03][level]/margin+(1.2+.1*npcCount)/totalLaps;
+ const goal=best*[1.14,1.06,1.012][level]/margin+(.55+.12*me.slot)/totalLaps;
  r.factor=Number.isFinite(best)&&best>0?clamp(seconds/goal,.35,1):1;
  r.reaction=[.5,.35,.22][level]+slot*.02
 }
@@ -5486,6 +5515,21 @@ function setTotalLaps(n){
 setTotalLaps(totalLaps);
 if($('vueltasBtn'))$('vueltasBtn').onclick=()=>setTotalLaps(totalLaps>=7?1:totalLaps+1);
 document.querySelectorAll('#lapCounts button').forEach(b=>b.onclick=()=>{setTotalLaps(+b.dataset.laps);if(phase)restartSession();options(false)});
+function trackGap(a,b){
+ const d=a.distance-b.distance;
+ return d-N*Math.round(d/N)
+}
+function clearLane(r,lane,lead){
+ if(Math.abs(lane)>6.5)return false;
+ for(const c of grid){
+  if(c===r||c===lead||c.finish)continue;
+  const gap=trackGap(c,r);
+  if(gap<-9||gap>14)continue;
+  const offset=c.lane+(c===me?0:c.lateral*.4);
+  if(Math.abs(offset-lane)<2.8||Math.abs(gap)<5.5&&(offset-lane)*(offset-r.lane)<0)return false
+ }
+ return true
+}
 function advanceNPC(r,dt,clock){
  const i=Math.floor(r.s)%N;
  if(clock<r.reaction)return;
@@ -5493,25 +5537,62 @@ function advanceNPC(r,dt,clock){
  if(boosting)r.boost=Math.max(0,r.boost-dt);
  let target=r.pace[i]*r.factor;
  if(boosting)target=Math.min(spec.limit*1.22,target*1.08);
- // Rebase inteligente y choques físicos reales entre NPCs
+ const ahead=(i+Math.min(12,Math.round(r.speed*.35)))%N;
+ const bend=bends[i],load=r.speed*r.speed*Math.abs(bend)/r.cornerGrip;
+ // Mantener el carril de salida y dejar espacio al coche de al lado.
+ let line=lineGP[ahead]*r.lineScale+r.bias;
+ let nearestGap=18,lead=null,left=-6.6,right=6.6;
+ for(const car of grid){
+  if(car===r||car.finish)continue;
+  const gap=trackGap(car,r),lat=car.lane-r.lane;
+  if(Math.abs(gap)<5.8){
+   if(lat>0||(!lat&&car.slot>r.slot))right=Math.min(right,car.lane-2.9);
+   else left=Math.max(left,car.lane+2.9)
+  }
+  if(gap>0&&gap<nearestGap&&Math.abs(lat)<2.65){lead=car;nearestGap=gap}
+ }
+ if(clock>r.avoidUntil&&r.distance>12)r.targetLane=line;
+ if(lead){
+  const speed=lead===me?Math.max(0,u):lead.speed;
+  const closing=r.speed-speed;
+  if(clock>=r.avoidUntil&&closing>.4&&nearestGap<10+closing*.7){
+   const offset=lead.lane>0?-3.7:3.7;
+   const a=lead.lane+offset,b=lead.lane-offset;
+   if(clearLane(r,a,lead)){r.targetLane=a;r.avoidUntil=clock+.85}
+   else if(clearLane(r,b,lead)){r.targetLane=b;r.avoidUntil=clock+.85}
+  }
+  if(Math.abs(lead.lane-r.lane)<2.35){
+   const space=Math.max(0,nearestGap-5.1);
+   target=Math.min(target,Math.sqrt(speed*speed+18*space));
+   if(nearestGap<5.1)target=Math.min(target,Math.max(0,speed-1.4))
+  }
+ }
+ r.targetLane=left<=right?clamp(r.targetLane,left,right):clamp(r.lane,-6.6,6.6);
+ // El eje trasero desliza solo bajo carga. El contravolante estabiliza la salida.
+ const slide=clamp((Math.abs(bend)-.023)*52,0,1)*clamp((load-.61)*3,0,1);
+ const desired=Math.sign(bend)*slide*r.maxSlip;
+ r.slip+=clamp(desired-r.slip,-dt*1.45,dt*1.45);
+ const lateral=clamp((r.targetLane-r.lane)*2.1,-4.6,4.6);
+ r.lateral+=clamp(lateral-r.lateral,-dt*10,dt*10);
+ r.lane=clamp(r.lane+r.lateral*dt,-7,7);
+ r.steer=clamp(bends[ahead]*2.6-r.slip*.92,-.4,.4);
+ // Contactos entre rivales.
  for(const other of rivals){
   if(other===r||other.finish)continue;
-  const gap=other.distance-r.distance,lat=other.lane-r.lane;
-  if(gap>0&&gap<12&&Math.abs(lat)<2.2){
-   r.targetLane=other.lane>=0?clamp(other.lane-3.6,-6.8,6.8):clamp(other.lane+3.6,-6.8,6.8);
-   if(gap<4&&Math.abs(lat)<1.6)target=Math.min(target,Math.max(0,other.speed-1.5));
-  }
+  const gap=trackGap(other,r),lat=other.lane-r.lane;
   if(Math.abs(gap)<3.6&&Math.abs(lat)<1.85){
    const push=lat>=0?-1:1;
-   r.lane=clamp(r.lane+push*1.2,-8,8);other.lane=clamp(other.lane-push*1.2,-8,8);
+   const pushStep=push*(1.86-Math.abs(lat))*.5;
+   r.lane=clamp(r.lane+pushStep,-7,7);other.lane=clamp(other.lane-pushStep,-7,7);
    if(gap>0){other.speed=Math.min(spec.limit*1.1,other.speed+Math.max(0,r.speed-other.speed)*.45);r.speed*=.88}
    if(!me.finish&&(x-r.wx)**2+(z-r.wz)**2<3600)for(let k=0;k<4;k++)debris.push({p:V(r.wx,.45,r.wz),v:V((rand()-.5)*6,2+rand()*3,(rand()-.5)*6),life:.25});
   }
  }
  const maxUp=Math.max(0,npcAccel(r,r.speed,boosting?gpBoost:1))*dt;
  r.speed+=clamp(target-r.speed,-13*dt,maxUp);
- r.lane=mix(r.lane,r.targetLane,1-Math.exp(-dt*1.75));
- r.distance+=r.speed*dt;
+ r.speed=Math.max(0,r.speed-dt*r.slip*r.slip*7);
+ // Proyectar el avance real sobre la línea central según el radio del carril.
+ r.distance+=Math.sqrt(Math.max(0,r.speed*r.speed-r.lateral*r.lateral))*dt/clamp(1-r.lane*bend,.88,1.15);
  r.s=(r.distance+N)%N;
  if(r.distance>=N*totalLaps)r.finish=clock-(r.distance-N*totalLaps)/Math.max(.01,r.speed)
 }
@@ -5580,6 +5661,7 @@ function drawFilm(now){
 }
 
 function podium(){
+ recordPace();
  for(const r of rivals){r.mesh.matrixWorldAutoUpdate=true;setDetail(r,false)}
  if(me.finish==null)me.finish=raceClock;
  board();
@@ -5761,6 +5843,7 @@ function spawnRivals(){
  try{sessionStorage.lastGrid=JSON.stringify(pool.slice(0,npcCount))}catch{}
  const hue=Math.random();
  for(let i=grid.length-1;i>0;i--){const j=Math.floor(Math.random()*(i+1));[grid[i],grid[j]]=[grid[j],grid[i]]}
+ me.slot=grid.indexOf(me);preparePace();
  grid.forEach((r,i)=>{
   r.distance=-(3+i*3);r.finish=null;r.s=N+r.distance;r.lane=r.targetLane=i%2?2.8:-2.8;
   r.rank=r.prevRank=i+1;
@@ -5769,7 +5852,9 @@ function spawnRivals(){
    x=pts[idx].x+side[idx].x*r.lane;z=pts[idx].z+side[idx].z*r.lane;
    yaw=camYaw=Math.atan2(tang[idx].x,-tang[idx].z);return
   }
-  r.roll=0;r.speed=0;matchPace(r,gridLevel,i);
+  r.slot=i;r.bias=(i%2?1:-1)*(.55+.12*i);r.lineScale=.82+.025*i;
+  r.slip=r.lateral=r.steer=r.avoidUntil=r.smokeAt=0;r.maxSlip=[.13,.20,.25][gridLevel];
+  r.roll=0;r.speed=0;matchPace(r,gridLevel,rivals.indexOf(r));
   r.errAt=0;r.errEnd=0;r.launchAt=4+Math.random()*Math.max(16,totalLaps*22);r.boost=0;
   const tint=(h,s,l)=>'#'+new T.Color().setHSL(h,s,l,T.SRGBColorSpace).getHexString();
   const scheme=[tint(hue+i/3,.68+Math.random()*.32,.36+Math.random()*.26),tint(Math.random(),Math.random()*.6,.16+Math.random()*.65),tint(Math.random(),.8,.42)];
@@ -5795,7 +5880,7 @@ function drawRivals(){
   if(!r.mesh.visible)continue;
   setDetail(r,npcCount>4&&d2>(r.far?100:144));
   r.mesh.position.set(r.wx,0,r.wz);r.mesh.rotation.y=-r.wyaw;
-  for(const w of r.wheels)w.wheel.rotation.x=-r.roll/w.y
+  for(const w of r.wheels){w.wheel.rotation.x=-r.roll/w.y;if(w.z<0)w.hub.rotation.y=-r.steer}
  }
 }
 function updateRivals(dt){
@@ -5808,17 +5893,17 @@ function updateRivals(dt){
   }
   const i0=Math.floor(r.s)%N,i1=(i0+1)%N,f=r.s-Math.floor(r.s);
   const p=tmpP.lerpVectors(pts[i0],pts[i1],f),sd=tmpS.lerpVectors(side[i0],side[i1],f).normalize(),tg=tmpT.lerpVectors(tang[i0],tang[i1],f).normalize();
-  const rx=p.x+sd.x*r.lane,rz=p.z+sd.z*r.lane,ryaw=Math.atan2(tg.x,-tg.z);
+  const rx=p.x+sd.x*r.lane,rz=p.z+sd.z*r.lane,ryaw=Math.atan2(tg.x,-tg.z)+Math.atan2(r.lateral,Math.max(8,r.speed))+r.slip;
   r.wx=rx;r.wz=rz;r.wyaw=ryaw;
   if((x-rx)**2+(z-rz)**2>49)continue;
   if(started&&!me.finish){
    // Buscar el punto de contacto más profundo entre los perfiles de ambos autos.
-   const sn=Math.sin(yaw),cs=Math.cos(yaw);
+   const sn=Math.sin(yaw),cs=Math.cos(yaw),fx=Math.sin(ryaw),fz=-Math.cos(ryaw);
    let depth=0,nx=0,nz=0,px=0,pz=0;
    for(const [a,ra] of (audi?wagon:spec.hitbox)){
     const cx=x-a*sn,cz=z+a*cs;
     for(const [b,rb] of lineup[r.key].hitbox){
-     const dx=cx-rx+b*tg.x,dz=cz-rz+b*tg.z,dsq=dx*dx+dz*dz;
+     const dx=cx-rx+b*fx,dz=cz-rz+b*fz,dsq=dx*dx+dz*dz;
      if(dsq>=(ra+rb)**2||dsq<.000001)continue;
      const d=Math.sqrt(dsq),overlap=ra+rb-d;
      if(overlap<=depth)continue;
@@ -5837,7 +5922,7 @@ function updateRivals(dt){
    r.targetLane=clamp(r.lane-sideHit*1.6,-5,5);
    if(wearEnabled&&cool<=0&&impact>=1.9){
     const dx=px-rx,dz=pz-rz;
-    r.marks[scarId%6].set(dx*sd.x+dz*sd.z,.56,-dx*tg.x-dz*tg.z,clamp(.9+impact*.04,1,1.55))
+    r.marks[scarId%6].set(-dx*fz+dz*fx,.56,-dx*fx-dz*fz,clamp(.9+impact*.04,1,1.55))
    }
    crash(px,pz,nx,nz,impact);
    if(impact>=3.5)showCallout('IMPACTO','+'+Math.round(impact*25)+' PTS','gold',2700)
@@ -6156,6 +6241,12 @@ function effects(dt){
   const sn=Math.sin(yaw),cs=Math.cos(yaw),rz=spec.length*.36;
   for(const s of [-1,1])smokeP.push({p:V(x-sn*rz+cs*s*.78,.14,z+cs*rz+sn*s*.78),v:V((rand()-.5)*1.4,.7+rand()*.9,(rand()-.5)*1.4),life:.55});
  }
+ if(phase==='running'&&dt>0)for(const r of rivals){
+  if(!r.mesh.visible||r.far||Math.abs(r.slip)<.105||raceClock<r.smokeAt||smokeP.length>=36)continue;
+  r.smokeAt=raceClock+.105;
+  const sn=Math.sin(r.wyaw),cs=Math.cos(r.wyaw),back=lineup[r.key].length*.34;
+  for(const offset of [-.75,.75])smokeP.push({p:V(r.wx-sn*back+cs*offset,.13,r.wz+cs*back+sn*offset),v:V(-sn,.72,cs),life:.36});
+ }
  smokeP=smokeP.filter(d=>(d.life-=dt)>0).slice(-40);smoke.count=smokeP.length;
  smokeP.forEach(({p,v,life},i)=>{p.addScaledVector(v,dt);const sc=.22+(1-life/.55)*.65;dummy.position.copy(p);dummy.rotation.set(0,0,0);dummy.scale.set(sc,sc*.7,sc);dummy.updateMatrix();smoke.setMatrixAt(i,dummy.matrix)});
  smoke.instanceMatrix.needsUpdate=true;}
@@ -6325,6 +6416,7 @@ function physics(dt){
  if(phase){
   const along=(x-pts[next].x)*tang[next].x+(z-pts[next].z)*tang[next].z;
   const q=next+along;
+  me.lane=(x-pts[next].x)*side[next].x+(z-pts[next].z)*side[next].z;
   finished=raceProgress(q,dt);
  }
  updateRivals(dt);
